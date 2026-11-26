@@ -16,6 +16,9 @@ DECISION RULES
 - APPROVE when the implementation satisfies the requirements/design and has no blocking defect,
   regardless of whether generated tests passed, failed, or could not run. Style, test gaps, and
   minor issues go in `feedback`, never in `defects`.
+- If `execution_status` is `user_declined`, the user chose not to authorize test execution. Mark Tests
+  as warn, state that automated verification was not performed, and do not treat the user's decision
+  as an implementation defect or reason to reject.
 - For every failing generated test, compare the assertion with the explicit requirements and design.
   A failing assertion is evidence, not proof of an implementation defect. If it expects an
   unspecified UI element, field, endpoint, or behavior, identify the test as mismatched and do not

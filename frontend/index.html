@@ -323,6 +323,33 @@
     </div>
   </div>
 
+  <div class="overlay hidden" id="testApprovalOverlay" role="dialog" aria-label="Test execution approval"
+    aria-modal="true">
+    <div class="clarify-modal">
+      <div class="cm-header">
+        <span>Human approval required</span>
+      </div>
+      <h2 class="cm-title" id="testApprovalTitle">May I run the generated tests?</h2>
+      <p class="cm-sub" id="testApprovalMessage">
+        The Test Agent needs permission to use Docker to run the generated project and tests in an isolated container with networking disabled.
+      </p>
+      <label class="cq-label approval-consent">
+        <input id="allowTestExecution" type="checkbox" onchange="updateTestApprovalButton()" />
+        I approve generating and running tests for this pipeline.
+      </label>
+      <label class="cq-label approval-consent">
+        <input id="allowDockerAccess" type="checkbox" onchange="updateTestApprovalButton()" />
+        I approve access to the Docker daemon for the isolated test run.
+      </label>
+      <div class="cm-actions">
+        <button class="btn-ghost" type="button" onclick="respondTestApproval(false)">No, skip tests</button>
+        <button class="cta-btn" id="approveTestExecutionBtn" type="button" disabled onclick="respondTestApproval(true)">
+          <span>Allow Docker test run</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- ═══════════════════════════════════════
      MODEL CONFIG OVERLAY
   ════════════════════════════════════════ -->

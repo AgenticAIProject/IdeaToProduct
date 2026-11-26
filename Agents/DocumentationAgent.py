@@ -1,5 +1,6 @@
 import imports
 import json
+from pathlib import Path
 from pydantic import BaseModel, Field
 from State_definition import AgentState
 from skill_registry import load_agent_skills
@@ -69,6 +70,67 @@ def _include_requirement_and_design_outputs(readme: str, requirements: dict, des
         + _artifact_to_markdown(design),
     ]
     return (readme + "\n\n---\n\n" if readme else "") + "\n\n---\n\n".join(sections) + "\n"
+
+
+def _write_project_documentation(
+    project_dir: Path,
+    documentation: DocumentationDocument,
+    requirements: dict,
+    design: dict,
+) -> tuple[dict, list[str]]:
+    """Write generated documentation and source artifacts as separate project files."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    documentation_payload = documentation.model_dump()
+    written_files = []
+
+    requirements_path = project_dir / "REQUIREMENTS.md"
+    requirements_path.write_text(
+        "# Requirements\n\n" + _artifact_to_markdown(requirements, level=2) + "\n",
+        encoding="utf-8",
+    )
+    written_files.append(requirements_path.name)
+
+    design_path = project_dir / "DESIGN.md"
+    design_path.write_text(
+        "# Design\n\n" + _artifact_to_markdown(design, level=2) + "\n",
+        encoding="utf-8",
+    )
+    written_files.append(design_path.name)
+
+    if documentation.readme:
+        complete_readme = _include_requirement_and_design_outputs(
+            documentation.readme,
+            requirements,
+            design,
+        )
+        (project_dir / "README.md").write_text(complete_readme, encoding="utf-8")
+        documentation_payload["readme"] = complete_readme
+        written_files.append("README.md")
+
+    documentation_files = {
+        "api_reference": "API_REFERENCE.md",
+        "architecture_overview": "ARCHITECTURE.md",
+        "user_guide": "USER_GUIDE.md",
+        "changelog": "CHANGELOG.md",
+    }
+    for field, filename in documentation_files.items():
+        content = getattr(documentation, field)
+        if content:
+            (project_dir / filename).write_text(content, encoding="utf-8")
+            written_files.append(filename)
+
+    manifest_path = project_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Generated project manifest must be a JSON object: {manifest_path}")
+        manifest["documentation_files"] = written_files
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    documentation_payload["files_written"] = written_files
+    documentation_payload["project_dir"] = str(project_dir)
+    return documentation_payload, written_files
+
 
 def Documentation_Agent(state: AgentState) -> dict:
     """
@@ -152,56 +214,21 @@ when the artifacts do not provide the information.
         human_prompt
     ])
 
-    documentation_payload: dict = response.model_dump()
-
     # ---------------------------------------------------------
     # Persist documentation files to the generated project folder
     # ---------------------------------------------------------
-    from pathlib import Path
-
     project_id = state.get("project_id") or "project"
     generated_project_path = state.get("generated_project_path")
     project_dir = Path(generated_project_path) if generated_project_path else None
     if project_dir is None or not project_dir.exists():
         project_dir = Path(__file__).resolve().parent.parent / "generated_projects" / project_id
 
-    project_dir.mkdir(parents=True, exist_ok=True)
-
-    written_doc_files: list[str] = []
-
-    if response.readme:
-        readme_path = project_dir / "README.md"
-        complete_readme = _include_requirement_and_design_outputs(
-            response.readme,
-            requirements if isinstance(requirements, dict) else {},
-            design if isinstance(design, dict) else {},
-        )
-        readme_path.write_text(complete_readme, encoding="utf-8")
-        documentation_payload["readme"] = complete_readme
-        written_doc_files.append("README.md")
-
-    if response.api_reference:
-        api_path = project_dir / "API_REFERENCE.md"
-        api_path.write_text(response.api_reference, encoding="utf-8")
-        written_doc_files.append("API_REFERENCE.md")
-
-    if response.architecture_overview:
-        arch_path = project_dir / "ARCHITECTURE.md"
-        arch_path.write_text(response.architecture_overview, encoding="utf-8")
-        written_doc_files.append("ARCHITECTURE.md")
-
-    if response.user_guide:
-        user_guide_path = project_dir / "USER_GUIDE.md"
-        user_guide_path.write_text(response.user_guide, encoding="utf-8")
-        written_doc_files.append("USER_GUIDE.md")
-
-    if response.changelog:
-        changelog_path = project_dir / "CHANGELOG.md"
-        changelog_path.write_text(response.changelog, encoding="utf-8")
-        written_doc_files.append("CHANGELOG.md")
-
-    documentation_payload["files_written"] = written_doc_files
-    documentation_payload["project_dir"] = str(project_dir)
+    documentation_payload, written_doc_files = _write_project_documentation(
+        project_dir,
+        response,
+        requirements if isinstance(requirements, dict) else {},
+        design if isinstance(design, dict) else {},
+    )
 
     print(f"  [Documentation Agent] Wrote {len(written_doc_files)} documentation files to: {project_dir}")
     for doc_name in written_doc_files:

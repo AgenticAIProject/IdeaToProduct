@@ -48,6 +48,27 @@ The system is designed around two core principles:
 1. **Artifact traceability** — outputs from each stage are preserved rather than silently overwritten.
 2. **Governed progression** — downstream stages are allowed to execute only when their prerequisites are satisfied.
 
+## Session persistence
+
+The server stores session metadata and artifact file paths in SQLite at
+`logs/pipeline_audit.db`. Requirements, design, test results, reviews,
+documentation, and other workflow artifacts are saved as JSON files under
+`pipeline_artifacts/<session-id>/`; generated project files remain under
+`generated_projects/`. LangGraph checkpoints use the same SQLite database, with
+structured or large checkpoint values stored as content-addressed files under
+`pipeline_checkpoints/`. These runtime data directories are local and excluded
+from Git.
+
+Install the checkpoint dependency before starting the server:
+
+```bash
+pip install -r requirements-checkpoint.txt
+```
+
+SQLite is local and requires no database credentials. Provider credentials
+remain in the project `.env` file. Sessions that were running when the server
+stopped can be resumed from the interface; resuming may call configured models.
+
 ---
 
 ## Agent skills
@@ -195,7 +216,12 @@ Review
 
 **Output:** Documentation artifact
 
-The Documentation Agent generates user-facing and project documentation based on the resulting system.
+The Documentation Agent writes the structured requirements and design to
+`REQUIREMENTS.md` and `DESIGN.md` in the generated project. It also writes
+`README.md`, `USER_GUIDE.md`, `API_REFERENCE.md`, `ARCHITECTURE.md`, and
+`CHANGELOG.md` when those documents are generated. The project manifest records
+the documentation file list, while the README continues to include the
+requirements and design sections for a single-file overview.
 
 ---
 
@@ -268,7 +294,24 @@ Executes generated code/tests and returns objective execution results such as pa
 
 ### GitHub MCP
 
-The Requirement stage uses GitHub through MCP to retrieve relevant issue information and ground requirement generation in real developer problem descriptions.
+The Requirement Agent connects to GitHub's hosted, read-only MCP issues endpoint
+and calls its `search_issues` tool to find relevant developer issue reports for
+grounding. The connection uses the official MCP Python SDK and Streamable HTTP;
+it does not call GitHub's REST API directly.
+
+Install the MCP client dependency:
+
+```bash
+pip install -r requirements-mcp.txt
+```
+
+Set `GITHUB_MCP_TOKEN` in `.env` to a GitHub token with only the permissions
+needed to read issues. The default endpoint is
+`https://api.githubcopilot.com/mcp/x/issues/readonly`. The endpoint is fixed so
+the GitHub token is sent only to GitHub. If the token is not configured or the
+MCP service is unavailable, the agent logs the reason and falls back to
+matching the curated issue samples in `Agents/github_archive_samples.json`.
+Only the idea's search keywords are sent to GitHub for issue search.
 
 ---
 

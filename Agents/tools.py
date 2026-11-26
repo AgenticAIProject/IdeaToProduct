@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import shutil
 
 from langchain_core.tools import tool
+from mcp_github_connector import GitHubMCPError, search_github_issues
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -204,80 +205,70 @@ def market_check(idea: str) -> dict:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# github_issues_check (Grounded with GH Archive / GitHub Public Issue Text)
+# github_issues_check (Grounded with GitHub MCP and curated issue samples)
 # ──────────────────────────────────────────────────────────────────────────────
 
 @tool
 def github_issues_check(keywords: list[str]) -> dict:
     """
-    Searches GitHub issues / GH Archive data for real developer bug reports
-    and edge cases matching the given feature keywords.
+    Searches GitHub issues through the read-only GitHub MCP server, falling back
+    to the curated local issue dataset if MCP is unavailable or has no matches.
 
     Returns a dict with:
         issues: list of issue dicts containing repo, title, body snippet, and labels
-        source: 'live_github_api' | 'gh_archive_samples'
+        source: 'github_mcp' | 'gh_archive_samples'
     """
-    import urllib.request
-    import urllib.parse
-
     query = " ".join(keywords[:3]).strip()
-    issues = []
-    source = "gh_archive_samples"
+    warning = ""
+    try:
+        result = search_github_issues(keywords[:5])
+    except GitHubMCPError as exc:
+        warning = str(exc)
+        print(f"  [Grounding] GitHub MCP unavailable: {warning}")
+        result = {"query": query, "source": "github_mcp", "issue_count": 0, "issues": []}
 
-    # Attempt live GitHub search API first (short timeout, no auth needed)
-    if query:
-        try:
-            encoded_q = urllib.parse.quote(f"{query} is:issue state:closed")
-            url = f"https://api.github.com/search/issues?q={encoded_q}&sort=reactions&per_page=3"
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "IdeaToProduct-Agent/1.0", "Accept": "application/vnd.github.v3+json"}
-            )
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                for item in data.get("items", [])[:3]:
-                    issues.append({
-                        "repo": item.get("repository_url", "").split("/")[-1] or "github",
-                        "title": item.get("title", ""),
-                        "body": (item.get("body") or "")[:250],
-                        "labels": [lbl.get("name", "") for lbl in item.get("labels", [])][:3]
-                    })
-                if issues:
-                    source = "live_github_api"
-        except Exception:
-            # Fall back to local GH Archive samples on network/rate-limit error
-            pass
-
-    # Fallback to local curated GH Archive dataset
-    if not issues:
-        archive_path = DATA_DIR / "github_archive_samples.json"
-        if archive_path.exists():
+    if not result["issues"]:
+        archive_path = Path(__file__).resolve().parent / "github_archive_samples.json"
+        if archive_path.is_file():
             try:
                 archive = json.loads(archive_path.read_text(encoding="utf-8"))
-                query_words = set(query.lower().split() + [kw.lower() for kw in keywords])
-                scored_issues = []
-                for entry in archive:
-                    entry_kws = set(entry.get("keywords", []))
-                    score = len(query_words.intersection(entry_kws))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"  [Grounding] Unable to read curated GitHub issue samples: {exc}")
+                archive = []
+            query_words = set(query.lower().split() + [kw.lower() for kw in keywords])
+            scored_issues = []
+            for entry in archive:
+                entry_kws = set(entry.get("keywords", []))
+                score = len(query_words.intersection(entry_kws))
+                if score:
                     scored_issues.append((score, entry))
-                scored_issues.sort(key=lambda x: x[0], reverse=True)
-                issues = [
-                    {
-                        "repo": item["repo"],
-                        "title": item["title"],
-                        "body": item["body"][:250],
-                        "labels": item["labels"]
-                    }
-                    for _, item in scored_issues[:3]
-                ]
-            except Exception:
-                pass
+            scored_issues.sort(key=lambda item: item[0], reverse=True)
+            sample_issues = [
+                {
+                    "repo": item["repo"],
+                    "title": item["title"],
+                    "body": item["body"][:250],
+                    "labels": item["labels"],
+                    "url": item.get("url", ""),
+                }
+                for _, item in scored_issues[:3]
+            ]
+            if sample_issues:
+                result["issues"] = sample_issues
+                result["issue_count"] = len(sample_issues)
+                result["source"] = "gh_archive_samples"
+
+        if result["source"] == "github_mcp" and not warning:
+            warning = "GitHub MCP returned no matching issues."
+        if warning:
+            result["warning"] = warning
 
     return {
         "query": query,
-        "source": source,
-        "issue_count": len(issues),
-        "issues": issues
+        "source": result["source"],
+        "issue_count": result["issue_count"],
+        "issues": result["issues"],
+        **({"warning": warning} if warning else {}),
     }
 
 
@@ -298,10 +289,13 @@ def fetch_github_grounding(idea: str) -> dict:
     keywords = [w for w in idea.lower().split() if len(w) > 3]
     raw = github_issues_check.invoke({"keywords": keywords[:5]})
 
-    issues_summary = [
-        f"- [{issue.get('repo')}] {issue.get('title')}: {issue.get('body', '')[:150]}"
-        for issue in raw.get("issues", [])
-    ]
+    issues_summary = []
+    for issue in raw.get("issues", []):
+        source_url = f" ({issue['url']})" if issue.get("url") else ""
+        issues_summary.append(
+            f"- [{issue.get('repo')}] {issue.get('title')}: "
+            f"{issue.get('body', '')[:150]}{source_url}"
+        )
     issues_text = "\n".join(issues_summary) if issues_summary else "No specific edge cases retrieved."
 
     print(f"  [Grounding] Retrieved {raw.get('issue_count', 0)} related developer issue cases ({raw.get('source')})")

@@ -9,8 +9,10 @@ Make sure you have set OPENROUTER_API_KEY in the .env file at the project root.
 
 import sys
 import json
+import uuid
 from pathlib import Path
 from graph import graph
+from langgraph.types import Command
 
 
 def print_section(title: str, char: str = "-", width: int = 60):
@@ -172,6 +174,8 @@ def main():
         "code":                    {},
         "code_version":            0,
         "generated_project_path":  "",
+        "test_execution_approval": "pending",
+        "docker_access_approval": "pending",
         "test_results":            {},
         "test_version":            0,
         "review":                  {},
@@ -185,11 +189,25 @@ def main():
         "retry_count":             {},
         "approval_status":         "pending",
     }
+    config = {"configurable": {"thread_id": f"cli-{uuid.uuid4()}"}}
 
     print("\nStarting IdeaToProduct Pipeline...\n")
 
     while True:
-        result = graph.invoke(state)
+        result = graph.invoke(state, config=config)
+        interrupts = result.get("__interrupt__", [])
+        if interrupts:
+            request = interrupts[0].value
+            if isinstance(request, dict) and request.get("type") == "test_execution":
+                print_section(request.get("title", "Test execution approval required"), "=")
+                print(request.get("message", "The Test Agent wants to run generated tests using Docker."))
+                allow_tests = input("\nMay I run the generated tests? [y/N]: ").strip().lower() in {"y", "yes"}
+                allow_docker = input("May I access Docker for the isolated test run? [y/N]: ").strip().lower() in {"y", "yes"}
+                state = Command(resume={
+                    "allow_tests": allow_tests,
+                    "allow_docker": allow_docker,
+                })
+                continue
         stage  = result.get("current_stage", "unknown")
 
         # -- Clarification round ------------------------------------------
@@ -200,9 +218,32 @@ def main():
 
             answers = []
             for i, q in enumerate(questions, 1):
-                print(f"  Q{i}: {q}")
+                question_text = q.get("question", "") if isinstance(q, dict) else str(q)
+                options = q.get("options", []) if isinstance(q, dict) else []
+                print(f"  Q{i}: {question_text}")
+                for option_index, option in enumerate(options, 1):
+                    print(f"    {option_index}. {option}")
                 ans = input(f"  A{i}: ").strip()
-                answers.append(f"Q: {q}\nA: {ans}")
+                category = q.get("category", "product") if isinstance(q, dict) else "product"
+                if category == "technology":
+                    while ans and ans.lower() != "skip":
+                        if ans.isdigit() and 1 <= int(ans) <= len(options):
+                            ans = options[int(ans) - 1]
+                            break
+                        matched = next((option for option in options if option.lower() == ans.lower()), None)
+                        if matched:
+                            ans = matched
+                            break
+                        ans = input("Choose a listed stack or type 'skip': ").strip()
+                if not ans or ans.lower() == "skip":
+                    answers.append({"skip": True})
+                else:
+                    answers.append({
+                        "question": question_text,
+                        "category": category,
+                        "selected_options": [ans] if ans in options else [],
+                        "details": "" if ans in options else ans,
+                    })
                 print()
 
             prev_answers = result.get("user_answers", [])

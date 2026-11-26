@@ -56,7 +56,10 @@ def generate_review_fallback(state: imports.AgentState) -> ReviewResult:
     test_results = state.get("test_results", {})
     failed_tests = test_results.get("failed_tests", 0)
     errors = test_results.get("errors", [])
+    tests_declined = test_results.get("execution_status") == "user_declined"
     has_test_issues = (
+        tests_declined
+        or
         failed_tests > 0
         or (not test_results.get("success", True) and bool(errors))
     )
@@ -76,6 +79,8 @@ def generate_review_fallback(state: imports.AgentState) -> ReviewResult:
             area="Tests",
             status="warn" if has_test_issues else "pass",
             note=(
+                "Test execution was declined by the user; implementation has not been verified by automated tests."
+                if tests_declined else
                 f"Test run reported {failed_tests} failure(s) or execution errors; "
                 "generated tests must be checked against the requirements."
                 if has_test_issues else "All verification tests passed successfully."
@@ -100,7 +105,9 @@ def generate_review_fallback(state: imports.AgentState) -> ReviewResult:
     approved = len(defects) == 0
     score = (6 if has_test_issues else 8) if approved else 4
     feedback = ["Maintain modular architecture and test coverage across subsequent revisions."]
-    if has_test_issues:
+    if tests_declined:
+        feedback.append("Automated testing was declined by the user; run tests later if verification is needed.")
+    elif has_test_issues:
         feedback.append(
             "Automated tests reported failures or execution errors; verify their assertions "
             "against the requirements before treating them as implementation defects."
@@ -113,6 +120,9 @@ def generate_review_fallback(state: imports.AgentState) -> ReviewResult:
         defects=defects,
         feedback=feedback if approved else ["Fix the identified implementation defects."],
         summary=(
+            "No blocking implementation defects were identified, but automated tests were not run because the user declined."
+            if approved and tests_declined
+            else
             "No blocking implementation defects were identified by the deterministic fallback. "
             "Automated test failures are flagged for verification against requirements."
             if approved and has_test_issues
@@ -200,6 +210,25 @@ def Review_Agent(state: imports.AgentState) -> dict:
     )
 
     test_results = state.get("test_results", {})
+    if test_results.get("execution_status") == "user_declined":
+        tests_check = next(
+            (check for check in response.checks if check.area.lower() == "tests"),
+            None,
+        )
+        if tests_check is None:
+            tests_check = GateCheck(area="Tests", status="warn")
+            response.checks.append(tests_check)
+        tests_check.status = "warn"
+        tests_check.note = "Test execution was declined by the user; implementation has not been verified by automated tests."
+        response.feedback = list(dict.fromkeys([
+            *response.feedback,
+            "Automated testing was declined by the user; run tests later if verification is needed.",
+        ]))
+        if "not run" not in response.summary.lower():
+            response.summary = (
+                f"{response.summary.rstrip()} Automated tests were not run because the user declined."
+            ).strip()
+
     test_gate_errors = list(test_results.get("test_quality", {}).get("errors", []))
     if test_results.get("execution_status") in ("unsupported_stack", "command_rejected", "test_quality_error"):
         test_gate_errors.extend(test_results.get("errors", []))

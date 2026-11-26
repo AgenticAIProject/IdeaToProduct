@@ -8,12 +8,13 @@
    GET  /api/sessions/active                      → { session: status payload | null }
    POST /api/stop         { session_id }           → { session_id, status:"stopping" }
    POST /api/answer        { session_id, answers[] } → { status:"resumed", session_id }
+   POST /api/resume        { session_id }             → resume interrupted checkpoint
    GET  /api/projects                              → { projects:[{ project_id, modified_at, file_count, files[] }] }
    GET  /api/workspace/:sid                       → { files:[{ path, content }] }
    GET  /api/export/:sid                          → project ZIP download
 
-   Status values: running | stopping | cancelled | clarification | done | error
-   Pipeline stages: requirement → design → code → test → review → documentation (→ release)
+   Status values: running | stopping | cancelled | clarification | approval_required | interrupted | done | error
+   Pipeline stages: requirement → design → code → test approval → test → review → documentation (→ release)
    ───────────────────────────────────────────────── */
 'use strict';
 
@@ -308,7 +309,7 @@ window.openPipelineOverview = async function () {
 
   if (activeSession) {
     handlePollResult(activeSession);
-    startPolling();
+    if (activeSession.status !== 'interrupted') startPolling();
   }
 }
 
@@ -442,6 +443,27 @@ function handlePollResult(data) {
     return;
   }
 
+  if (data.status === 'approval_required') {
+    clearInterval(State.pollTimer);
+    addActivity('Test Agent', 'Approval required', 'Waiting for permission to use Docker and run generated tests');
+    setNavPipelineStatus('paused');
+    setSbStatus('paused');
+    showTestApprovalOverlay(data.result?.test_approval_request);
+    return;
+  }
+
+  if (data.status === 'interrupted') {
+    clearInterval(State.pollTimer);
+    setNavPipelineStatus('paused');
+    setSbStatus('paused');
+    if (window.confirm(
+      'This pipeline was interrupted when the server stopped. Resume it from its last saved checkpoint? Resuming may make additional model calls.'
+    )) {
+      window.resumeInterruptedSession();
+    }
+    return;
+  }
+
   if (data.status !== 'done') {
     setNavPipelineStatus('running');
     setSbStatus('running');
@@ -548,26 +570,6 @@ function populateLiveViews(result) {
 /* ═════════════════════════════════════════════════
    6. CLARIFICATION OVERLAY
 ═════════════════════════════════════════════════ */
-function getQuestionPresetOptions(qText) {
-  const t = qText.toLowerCase();
-  if (t.includes('db') || t.includes('data') || t.includes('storage') || t.includes('database')) {
-    return ["PostgreSQL", "SQLite / Local DB", "MongoDB / NoSQL", "Redis Cache", "Supabase"];
-  }
-  if (t.includes('auth') || t.includes('user') || t.includes('login') || t.includes('account')) {
-    return ["Email & Password", "Google / Social OAuth", "JWT Token Auth", "Passwordless / Magic Link", "RBAC Permissions"];
-  }
-  if (t.includes('ui') || t.includes('frontend') || t.includes('design') || t.includes('theme') || t.includes('style')) {
-    return ["Modern Dark Theme", "Sleek Minimalist", "Mobile Responsive", "High Contrast"];
-  }
-  if (t.includes('platform') || t.includes('deploy') || t.includes('target') || t.includes('device')) {
-    return ["Web Application", "Mobile (iOS / Android)", "Desktop App", "CLI Tool", "Cloud / Docker"];
-  }
-  if (t.includes('api') || t.includes('backend') || t.includes('architecture') || t.includes('protocol')) {
-    return ["RESTful API", "GraphQL API", "WebSocket Realtime", "Serverless Functions"];
-  }
-  return ["Standard Best Practice", "Minimal MVP", "Production & Scalable", "Security First"];
-}
-
 function showClarifyOverlay(questions) {
   const overlay = $('clarifyOverlay');
   const cont = $('cmQuestions');
@@ -575,44 +577,51 @@ function showClarifyOverlay(questions) {
   cont.innerHTML = '';
   const visibleQuestions = Array.isArray(questions) && questions.length
     ? questions
-    : ['What is the primary user workflow or outcome this product must support?'];
+    : [{ question: 'What is the primary user workflow or outcome this product must support?', options: [] }];
 
   visibleQuestions.forEach((q, i) => {
-    const qText = typeof q === 'string' ? q : (q.question || q.text || 'Clarification Question');
-    const presets = (Array.isArray(q.options) && q.options.length) ? q.options : getQuestionPresetOptions(qText);
+    const question = typeof q === 'string' ? { question: q, options: [] } : q;
+    const qText = question.question || question.text || 'Clarification Question';
+    const options = Array.isArray(question.options) ? question.options.filter((option) => typeof option === 'string') : [];
+    const selectionMode = question.selection_mode === 'multiple' ? 'multiple' : 'single';
 
     const div = document.createElement('div');
     div.className = 'cq-item';
     div.dataset.cqIndex = i;
+    div.dataset.cqQuestion = qText;
+    div.dataset.cqCategory = question.category || 'product';
+    div.dataset.selectionMode = selectionMode;
+    const technologyQuestion = div.dataset.cqCategory === 'technology';
 
-    let optionsHtml = presets.map((opt) => `
-      <button type="button" class="cq-chip" data-val="${escHtml(opt)}" onclick="toggleCqChip(this)">
+    const optionsHtml = options.map((opt) => `
+      <button type="button" class="cq-chip" data-val="${escHtml(opt)}" aria-pressed="false" onclick="toggleCqChip(this)">
         <svg class="cq-chip-check" width="12" height="12" viewBox="0 0 12 12" fill="none">
           <path d="M2.5 6L5 8.5L9.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span>${escHtml(opt)}</span>
       </button>
     `).join('');
+    const selectionHint = selectionMode === 'multiple' ? 'Select all that apply, or add details:' : 'Choose one option, or add details:';
 
     div.innerHTML = `
       <div class="cq-header">
         <span class="cq-num">${String(i + 1).padStart(2, '0')}</span>
         <label class="cq-label" for="cq-${i}">${escHtml(qText)}</label>
       </div>
-      <div class="cq-subtitle">Select options or type custom details:</div>
-      <div class="cq-chips-container" id="cq-chips-${i}">
+      <div class="cq-subtitle">${escHtml(selectionHint)}</div>
+      <div class="cq-chips-container" id="cq-chips-${i}" role="group" aria-label="${escHtml(qText)}">
         ${optionsHtml}
       </div>
-      <div class="cq-custom-chip-row">
+      ${technologyQuestion ? '' : `<div class="cq-custom-chip-row">
         <input type="text" class="cq-custom-chip-input" id="cq-custom-chip-in-${i}"
           placeholder="+ Add custom option…"
           onkeydown="if(event.key==='Enter'){event.preventDefault();addCustomCqChip(${i});}" />
         <button type="button" class="cq-add-chip-btn" onclick="addCustomCqChip(${i})">+ Add</button>
-      </div>
-      <div class="cq-input-wrapper">
+      </div>`}
+      ${technologyQuestion ? '' : `<div class="cq-input-wrapper">
         <textarea id="cq-${i}" class="cq-textarea" rows="2"
           placeholder="Additional context (optional)…"></textarea>
-      </div>
+      </div>`}
     `;
     cont.appendChild(div);
   });
@@ -621,7 +630,16 @@ function showClarifyOverlay(questions) {
 }
 
 window.toggleCqChip = function (btn) {
-  btn.classList.toggle('selected');
+  const item = btn.closest('.cq-item');
+  const selected = btn.classList.contains('selected');
+  if (item?.dataset.selectionMode === 'single') {
+    item.querySelectorAll('.cq-chip.selected').forEach((chip) => {
+      chip.classList.remove('selected');
+      chip.setAttribute('aria-pressed', 'false');
+    });
+  }
+  btn.classList.toggle('selected', !selected);
+  btn.setAttribute('aria-pressed', String(!selected));
 };
 
 window.addCustomCqChip = function (index) {
@@ -630,11 +648,20 @@ window.addCustomCqChip = function (index) {
   if (!val) return;
 
   const chipsCont = $(`cq-chips-${index}`);
+  const existing = Array.from(chipsCont?.querySelectorAll('.cq-chip') || [])
+    .find((chip) => chip.dataset.val?.toLowerCase() === val.toLowerCase());
+  if (existing) {
+    window.toggleCqChip(existing);
+    inp.value = '';
+    return;
+  }
+  if (!chipsCont) return;
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = 'cq-chip selected';
+  btn.className = 'cq-chip';
   btn.dataset.val = val;
-  btn.setAttribute('onclick', 'toggleCqChip(this)');
+  btn.setAttribute('aria-pressed', 'false');
+  btn.onclick = () => window.toggleCqChip(btn);
   btn.innerHTML = `
     <svg class="cq-chip-check" width="12" height="12" viewBox="0 0 12 12" fill="none">
       <path d="M2.5 6L5 8.5L9.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -642,6 +669,7 @@ window.addCustomCqChip = function (index) {
     <span>${escHtml(val)}</span>
   `;
   chipsCont.appendChild(btn);
+  window.toggleCqChip(btn);
   inp.value = '';
 };
 
@@ -654,22 +682,28 @@ window.submitClarification = async function () {
     const selectedChips = Array.from(item.querySelectorAll('.cq-chip.selected')).map(c => c.dataset.val);
     const textarea = item.querySelector('.cq-textarea');
     const customText = textarea ? textarea.value.trim() : '';
+    const isTechnologyQuestion = item.dataset.cqCategory === 'technology';
 
-    if (selectedChips.length === 0 && !customText) {
+    const missingAnswer = isTechnologyQuestion
+      ? selectedChips.length !== 1
+      : selectedChips.length === 0 && !customText;
+    if (missingAnswer) {
       valid = false;
       if (textarea) shakeEl(textarea);
       item.classList.add('cq-item-error');
     } else {
       item.classList.remove('cq-item-error');
-      let combinedStr = '';
-      if (selectedChips.length > 0) {
-        combinedStr += `Selected options: [${selectedChips.join(', ')}]`;
+      if (item.dataset.selectionMode === 'single' && selectedChips.length > 1) {
+        valid = false;
+        item.classList.add('cq-item-error');
+        return;
       }
-      if (customText) {
-        if (combinedStr) combinedStr += ' | ';
-        combinedStr += `Details: ${customText}`;
-      }
-      answers.push(combinedStr);
+      answers.push({
+        question: item.dataset.cqQuestion,
+        category: item.dataset.cqCategory,
+        selected_options: selectedChips,
+        details: customText,
+      });
     }
   });
 
@@ -704,11 +738,77 @@ window.skipClarification = async function () {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         session_id: State.sessionId,
-        answers: ["skip (proceed with standard architectural defaults)"]
+          skip: true,
       }),
     });
     if (!res.ok) throw new Error(await res.text());
 
+    setNavPipelineStatus('running');
+    setSbStatus('running');
+    startPolling();
+  } catch (err) {
+    showPipelineError(err.message);
+  }
+};
+
+function showTestApprovalOverlay(request) {
+  const overlay = $('testApprovalOverlay');
+  if (!overlay) return;
+  $('allowTestExecution').checked = false;
+  $('allowDockerAccess').checked = false;
+  updateTestApprovalButton();
+  $('testApprovalTitle').textContent = request?.title || 'May I run the generated tests?';
+  $('testApprovalMessage').textContent = request?.message
+    || 'The Test Agent needs permission to use Docker to run the generated project and tests in an isolated container with networking disabled.';
+  overlay.classList.remove('hidden');
+}
+
+window.updateTestApprovalButton = function () {
+  const allowed = Boolean($('allowTestExecution')?.checked && $('allowDockerAccess')?.checked);
+  const button = $('approveTestExecutionBtn');
+  if (button) button.disabled = !allowed;
+};
+
+window.respondTestApproval = async function (approved) {
+  const overlay = $('testApprovalOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  const allowTests = approved && Boolean($('allowTestExecution')?.checked);
+  const allowDocker = approved && Boolean($('allowDockerAccess')?.checked);
+
+  try {
+    const res = await fetch(`${API}/api/test-approval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: State.sessionId,
+        allow_tests: allowTests,
+        allow_docker: allowDocker,
+      }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+
+    addActivity(
+      'User',
+      allowTests && allowDocker ? 'Approved test execution' : 'Declined test execution',
+      allowTests && allowDocker ? 'Docker test run authorized for this pipeline' : 'Tests skipped; review will continue',
+    );
+    setNavPipelineStatus('running');
+    setSbStatus('running');
+    startPolling();
+  } catch (err) {
+    showPipelineError(err.message);
+  }
+};
+
+window.resumeInterruptedSession = async function () {
+  try {
+    const res = await fetch(`${API}/api/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: State.sessionId }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    addActivity('User', 'Resumed pipeline', 'Continuing from the last durable checkpoint');
     setNavPipelineStatus('running');
     setSbStatus('running');
     startPolling();
@@ -1119,6 +1219,7 @@ function renderOverview(data) {
           : State.status === 'stopping' ? 'Pipeline is stopping…'
             : State.status === 'cancelled' ? 'Pipeline was stopped.'
               : State.status === 'clarification' ? 'Waiting for your input.'
+                : State.status === 'interrupted' ? 'Pipeline interrupted; resume is available.'
                 : State.status === 'error' ? 'Pipeline failed.'
                   : 'Pipeline is running…')
         : isOverviewOnly ? 'No pipeline is running. Start a build from the landing page when you are ready.'
@@ -1935,7 +2036,7 @@ function renderGitHubView() {
           <div class="gh-info-steps">
             <div class="gh-step">
               <span class="gh-step-num">1</span>
-              <span>Pipeline completes all 6 stages</span>
+              <span>Pipeline completes generation, review, and documentation</span>
             </div>
             <div class="gh-step">
               <span class="gh-step-num">2</span>
@@ -1943,7 +2044,7 @@ function renderGitHubView() {
             </div>
             <div class="gh-step">
               <span class="gh-step-num">3</span>
-              <span>Release Agent pushes to your repo</span>
+              <span>You explicitly confirm before publishing to GitHub</span>
             </div>
           </div>
         </div>
@@ -1965,6 +2066,9 @@ function renderGitHubView() {
       if (!repo) {
         $('githubRepoInput').classList.add('gh-input-error');
         setTimeout(() => $('githubRepoInput').classList.remove('gh-input-error'), 800);
+        return;
+      }
+      if (!window.confirm(`Publish the generated project to ${repo}? This will create a commit and push it to that GitHub repository.`)) {
         return;
       }
       State.githubRepo = repo;

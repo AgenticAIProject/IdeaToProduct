@@ -209,6 +209,14 @@ def Test_Agent(state: AgentState) -> dict:
     """
     print("\nTest Agent received code artifact for testing.")
 
+    if (
+        state.get("test_execution_approval") != "approved"
+        or state.get("docker_access_approval") != "approved"
+    ):
+        raise PermissionError(
+            "Test execution requires explicit user approval for both running tests and accessing Docker."
+        )
+
     requirements = state.get("requirements", {})
     design = state.get("design", {})
     code_artifact = state.get("code", {})

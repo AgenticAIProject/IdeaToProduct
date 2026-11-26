@@ -23,7 +23,9 @@ env/
 Thumbs.db
 
 # Logs
-
+logs/
+pipeline_artifacts/
+pipeline_checkpoints/
 
 info.md
 generated_projects

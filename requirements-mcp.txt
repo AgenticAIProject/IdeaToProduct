@@ -1,0 +1,2 @@
+# Official MCP Python SDK for GitHub's remote MCP server.
+mcp>=1.9,<2.0

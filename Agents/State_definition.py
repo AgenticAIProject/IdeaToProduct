@@ -10,8 +10,8 @@ class AgentState(TypedDict):
     idea: str
 
     # Requirements & Grounding
-    clarification_questions: list[str]
-    user_answers: list[str]
+    clarification_questions: list[dict]
+    user_answers: list[dict | str]
     clarification_round: int
     requirements: dict
     requirements_version: int
@@ -27,6 +27,8 @@ class AgentState(TypedDict):
     generated_project_path: str
 
     # Testing
+    test_execution_approval: str
+    docker_access_approval: str
     test_results: dict
     test_version: int
 

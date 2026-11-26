@@ -9,6 +9,7 @@ if agents_dir not in sys.path:
 from State_definition import AgentState
 from graph import graph
 from pprint import pprint
+from langgraph.types import Command
 
 def main():
     print("=" * 60)
@@ -50,6 +51,8 @@ def main():
         "code_version": 0,
         "generated_project_path": "",
         
+        "test_execution_approval": "pending",
+        "docker_access_approval": "pending",
         "test_results": {},
         "test_version": 0,
         
@@ -88,8 +91,30 @@ def main():
     # --- Clarification loop ---
     # If the RequirementAgent needs more info, it pauses here.
     # We print questions, collect user answers, and resume the graph
-    # using the same thread_id so MemorySaver restores the checkpoint.
-    while result.get("workflow_status") == "waiting_for_user":
+    # using the same thread_id so the SQLite checkpointer restores the checkpoint.
+    while True:
+        interrupts = result.get("__interrupt__", [])
+        if interrupts:
+            request = interrupts[0].value
+            if isinstance(request, dict) and request.get("type") == "test_execution":
+                print("\n" + "=" * 50)
+                print(request.get("title", "Test execution approval required"))
+                print("=" * 50)
+                print(request.get("message", "The Test Agent wants to run generated tests using Docker."))
+                allow_tests = input("\nMay I run the generated tests? [y/N]: ").strip().lower() in {"y", "yes"}
+                allow_docker = input("May I access Docker for the isolated test run? [y/N]: ").strip().lower() in {"y", "yes"}
+                result = graph.invoke(
+                    Command(resume={
+                        "allow_tests": allow_tests,
+                        "allow_docker": allow_docker,
+                    }),
+                    config=config,
+                )
+                continue
+
+        if result.get("workflow_status") != "waiting_for_user":
+            break
+
         questions = result.get("clarification_questions", [])
 
         print("\n" + "="*50)
@@ -101,13 +126,35 @@ def main():
         user_skipped = False
 
         for i, question in enumerate(questions, 1):
-            print(f"Q{i}: {question}")
+            question_text = question.get("question", "") if isinstance(question, dict) else str(question)
+            options = question.get("options", []) if isinstance(question, dict) else []
+            print(f"Q{i}: {question_text}")
+            if options:
+                for option_index, option in enumerate(options, 1):
+                    print(f"  {option_index}. {option}")
             answer = input("Your answer (or press Enter to skip): ").strip()
+            category = question.get("category", "product") if isinstance(question, dict) else "product"
+            if category == "technology":
+                while answer and answer.lower() != "skip":
+                    if answer.isdigit() and 1 <= int(answer) <= len(options):
+                        answer = options[int(answer) - 1]
+                        break
+                    matched = next((option for option in options if option.lower() == answer.lower()), None)
+                    if matched:
+                        answer = matched
+                        break
+                    answer = input("Choose a listed stack or type 'skip': ").strip()
             if not answer or answer.lower() == "skip":
-                collected_answers.append(f"Q: {question}\nA: Skip (use standard architectural defaults)")
+                collected_answers.append({"skip": True})
                 user_skipped = True
             else:
-                collected_answers.append(f"Q: {question}\nA: {answer}")
+                selected_options = [answer] if answer in options else []
+                collected_answers.append({
+                    "question": question_text,
+                    "category": category,
+                    "selected_options": selected_options,
+                    "details": "" if selected_options else answer,
+                })
             print()
 
         # Merge new answers into the existing ones and resume

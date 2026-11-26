@@ -35,6 +35,8 @@ Only relevant ones. Do not invent numeric targets. If a number is needed and unk
 
 CONSTRAINTS / ASSUMPTIONS / OPEN QUESTIONS
 - Constraints only if the user or the problem states them.
+- Treat a stack selected in a clarification answer as an explicit user constraint. "Choose for me" is
+  not a stack constraint; leave the implementation choice to the Design Agent.
 - Record any needed guess as an assumption.
 - Open questions are for unresolved items that could change the scope. They do not block this stage.
 

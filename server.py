@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
+from langgraph.types import Command
 
 # Add Agents to path
 ROOT_DIR = Path(__file__).resolve().parent
@@ -18,10 +19,34 @@ from Agents.State_definition import AgentState
 from Agents.graph import graph
 from Agents.ReleaseAgent import Release_Agent
 import imports as agent_imports
+import db_logger
 
-# In-memory sessions store
-sessions = {}
+# SQLite stores session metadata and artifact paths; artifact bodies are loaded from disk.
+sessions = db_logger.load_all_sessions()
 sessions_lock = threading.Lock()
+
+
+def _persist_session_snapshot(session_id: str, result: dict | None = None) -> None:
+    with sessions_lock:
+        session = dict(sessions[session_id])
+        if result is not None:
+            session["result"] = dict(result)
+    if result is not None:
+        db_logger.save_artifacts(session_id, result)
+    db_logger.save_session(session_id, session)
+
+
+def _persist_cancelled_session(session_id: str, result: dict | None = None) -> None:
+    with sessions_lock:
+        session = sessions[session_id]
+        session["is_running"] = False
+        session["status"] = "cancelled"
+        if result is not None:
+            session["result"] = dict(result)
+    if result is not None:
+        _persist_session_snapshot(session_id, result)
+    else:
+        db_logger.save_session(session_id, dict(session))
 
 
 def _session_project_dir(session):
@@ -123,14 +148,19 @@ def run_release_thread(
                     or release_result.get("reason")
                     or f"GitHub release did not succeed ({release_result.get('status', 'unknown')})."
                 )
+            release_snapshot = dict(session)
+            release_snapshot["result"] = release_state
+        _persist_session_snapshot(session_id, release_state)
     except Exception as exc:
         with sessions_lock:
             sessions[session_id]["is_running"] = False
             sessions[session_id]["status"] = "error"
             sessions[session_id]["error"] = str(exc)
+            release_snapshot = dict(sessions[session_id])
+        db_logger.save_session(session_id, release_snapshot)
 
 
-def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
+def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None, resume_checkpoint=False):
     """Executes or resumes the LangGraph pipeline in a background worker thread."""
     config = {
         "configurable": {"thread_id": thread_id},
@@ -140,15 +170,20 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
     try:
         with sessions_lock:
             session = sessions[session_id]
-            if session.get("cancel_requested"):
-                session["is_running"] = False
-                session["status"] = "cancelled"
-                return
-            session["is_running"] = True
-            session["status"] = "running"
-            session["error"] = None
+            cancelled = session.get("cancel_requested")
+            if not cancelled:
+                session["is_running"] = True
+                session["status"] = "running"
+                session["error"] = None
+                start_snapshot = dict(session)
+        if cancelled:
+            _persist_cancelled_session(session_id)
+            return
+        db_logger.save_session(session_id, start_snapshot)
 
-        if resume_input:
+        if resume_checkpoint:
+            graph_input = None
+        elif resume_input is not None:
             graph_input = resume_input
         else:
             initial_state: AgentState = {
@@ -166,6 +201,8 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
                 "code": {},
                 "code_version": 0,
                 "generated_project_path": "",
+                "test_execution_approval": "pending",
+                "docker_access_approval": "pending",
                 "test_results": {},
                 "test_version": 0,
                 "review": {},
@@ -188,16 +225,17 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
             }
             graph_input = initial_state
 
-        result = {}
+        with sessions_lock:
+            result = dict(sessions[session_id].get("result") or {})
+        approval_request = None
         stream = iter(graph.stream(graph_input, config=config, stream_mode="updates"))
         while True:
             with sessions_lock:
                 session = sessions[session_id]
-                if session.get("cancel_requested"):
-                    session["is_running"] = False
-                    session["status"] = "cancelled"
-                    session["result"] = dict(result) or session.get("result")
-                    return
+                cancelled = session.get("cancel_requested")
+            if cancelled:
+                _persist_cancelled_session(session_id, result)
+                return
 
             try:
                 update = next(stream)
@@ -207,8 +245,23 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
             if not isinstance(update, dict):
                 continue
 
+            interrupts = update.get("__interrupt__")
+            if interrupts:
+                interrupt_value = interrupts[0].value
+                if isinstance(interrupt_value, dict) and interrupt_value.get("type") == "test_execution":
+                    approval_request = interrupt_value
+                    break
+
             for node_name, node_update in update.items():
                 if not isinstance(node_update, dict):
+                    continue
+                if "__interrupt__" in node_update:
+                    nested_interrupts = node_update["__interrupt__"]
+                    if nested_interrupts:
+                        interrupt_value = nested_interrupts[0].value
+                        if isinstance(interrupt_value, dict) and interrupt_value.get("type") == "test_execution":
+                            approval_request = interrupt_value
+                            break
                     continue
                 result.update(node_update)
                 stage = node_update.get("current_stage", node_name)
@@ -217,42 +270,85 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
                     session = sessions[session_id]
                     session["stage"] = stage
                     session["result"] = dict(result)
-                    if session.get("cancel_requested"):
-                        session["is_running"] = False
-                        session["status"] = "cancelled"
-                        return
+                    cancelled = session.get("cancel_requested")
                     if workflow_status == "waiting_for_user":
                         session["status"] = "clarification"
+                        session["is_running"] = False
+                if cancelled:
+                    _persist_cancelled_session(session_id, result)
+                    return
+                _persist_session_snapshot(session_id, result)
+                db_logger.log_stage_execution(
+                    session_id=session_id,
+                    stage=stage,
+                    version=int(node_update.get(f"{stage}_version", 1) or 1),
+                    status=workflow_status,
+                    summary=f"Node {node_name} completed with status {workflow_status}",
+                    token_usage=result.get("token_usage", {}).get(stage),
+                )
+                if stage == "review":
+                    review = node_update.get("review") or {}
+                    db_logger.log_governance_signoff(
+                        session_id=session_id,
+                        stage=stage,
+                        verdict=str(node_update.get("approval_status", "pending")),
+                        score=float(review.get("overall_score", 0) or 0),
+                        details={
+                            "summary": review.get("summary", ""),
+                            "defects": review.get("defects", []),
+                        },
+                    )
+            if approval_request:
+                break
+
+        if approval_request:
+            checkpoint = graph.get_state(config)
+            if checkpoint and isinstance(checkpoint.values, dict):
+                result = dict(checkpoint.values)
+            result["test_approval_request"] = approval_request
+            with sessions_lock:
+                session = sessions[session_id]
+                session["is_running"] = False
+                session["status"] = "approval_required"
+                session["stage"] = "test_approval"
+                session["result"] = dict(result)
+            _persist_session_snapshot(session_id, result)
+            return
+
+        checkpoint = graph.get_state(config)
+        if checkpoint and isinstance(checkpoint.values, dict):
+            result = dict(checkpoint.values)
 
         if not result:
             raise RuntimeError("Pipeline produced no agent updates.")
 
         with sessions_lock:
             session = sessions[session_id]
-            if session.get("cancel_requested"):
-                session["is_running"] = False
-                session["status"] = "cancelled"
-                session["result"] = dict(result)
-                return
-            stage = result.get("current_stage", "documentation")
-            workflow_status = result.get("workflow_status", "done")
+            cancelled = session.get("cancel_requested")
+            if not cancelled:
+                stage = result.get("current_stage", "documentation")
+                workflow_status = result.get("workflow_status", "done")
 
-            if workflow_status == "waiting_for_user":
-                session["status"] = "clarification"
-                session["stage"] = "clarification"
-                session["is_running"] = False
-                session["result"] = result
-            elif workflow_status == "failed":
-                session["status"] = "error"
-                session["stage"] = stage
-                session["is_running"] = False
-                session["result"] = result
-                session["error"] = "Pipeline ended with a failed agent stage."
-            else:
-                session["status"] = "done"
-                session["stage"] = stage
-                session["is_running"] = False
-                session["result"] = result
+                if workflow_status == "waiting_for_user":
+                    session["status"] = "clarification"
+                    session["stage"] = "clarification"
+                    session["is_running"] = False
+                    session["result"] = result
+                elif workflow_status == "failed":
+                    session["status"] = "error"
+                    session["stage"] = stage
+                    session["is_running"] = False
+                    session["result"] = result
+                    session["error"] = "Pipeline ended with a failed agent stage."
+                else:
+                    session["status"] = "done"
+                    session["stage"] = stage
+                    session["is_running"] = False
+                    session["result"] = result
+        if cancelled:
+            _persist_cancelled_session(session_id, result)
+            return
+        _persist_session_snapshot(session_id, result)
 
     except Exception as exc:
         with sessions_lock:
@@ -263,6 +359,8 @@ def run_pipeline_thread(session_id: str, thread_id: str, resume_input=None):
             else:
                 session["status"] = "error"
                 session["error"] = str(exc)
+            failed_result = dict(session.get("result") or {})
+        _persist_session_snapshot(session_id, failed_result)
 
 
 class PipelineServerHandler(SimpleHTTPRequestHandler):
@@ -291,7 +389,15 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
         if path == "/api/sessions/active":
             with sessions_lock:
                 active_session = next(
-                    (session for session in reversed(list(sessions.values())) if session.get("is_running")),
+                    (
+                        session for session in reversed(list(sessions.values()))
+                        if session.get("is_running")
+                        or session.get("status") in (
+                            "clarification",
+                            "approval_required",
+                            "interrupted",
+                        )
+                    ),
                     None,
                 )
                 payload = {
@@ -521,6 +627,8 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
                     "session_id": session_id,
                     "project_id": project_id,
                     "thread_id": thread_id,
+                    "artifact_dir": str(db_logger.ARTIFACT_ROOT / session_id),
+                    "project_path": str(ROOT_DIR / "generated_projects" / project_id),
                     "idea": idea,
                     "is_running": True,
                     "status": "running",
@@ -529,6 +637,8 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
                     "result": None,
                     "cancel_requested": False,
                 }
+                session_snapshot = dict(sessions[session_id])
+            db_logger.save_session(session_id, session_snapshot)
 
             worker = threading.Thread(
                 target=run_pipeline_thread,
@@ -577,6 +687,8 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
 
                 session["cancel_requested"] = True
                 session["status"] = "stopping"
+                session_snapshot = dict(session)
+            db_logger.save_session(session_id, session_snapshot)
 
             self.send_response(202)
             self._send_cors_headers()
@@ -585,9 +697,58 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps({"status": "stopping", "session_id": session_id}).encode("utf-8"))
             return
 
+        elif path == "/api/resume":
+            session_id = body.get("session_id")
+            with sessions_lock:
+                session = sessions.get(session_id)
+                if not session:
+                    self.send_response(404)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "Session not found"}).encode("utf-8"))
+                    return
+                if session.get("status") != "interrupted" or session.get("is_running"):
+                    self.send_response(409)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "No interrupted pipeline is waiting to resume"}).encode("utf-8"))
+                    return
+
+                thread_id = session["thread_id"]
+                session["is_running"] = True
+                session["status"] = "running"
+                session["stage"] = session.get("stage") or "requirements"
+                session["error"] = None
+                session["cancel_requested"] = False
+                session_snapshot = dict(session)
+
+            db_logger.save_session(session_id, session_snapshot)
+            worker = threading.Thread(
+                target=run_pipeline_thread,
+                args=(session_id, thread_id, None, True),
+                daemon=True,
+            )
+            worker.start()
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "resumed", "session_id": session_id}).encode("utf-8"))
+            return
+
         elif path == "/api/answer":
             session_id = body.get("session_id")
             answers = body.get("answers", [])
+            skip_clarification = body.get("skip") is True
+            if not skip_clarification and not isinstance(answers, list):
+                self.send_response(400)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "answers must be a list"}).encode("utf-8"))
+                return
 
             with sessions_lock:
                 session = sessions.get(session_id)
@@ -604,22 +765,97 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
                 prior_answers = prev_result.get("user_answers", [])
                 questions = prev_result.get("clarification_questions", [])
 
-                collected_answers = []
-                for i, ans in enumerate(answers):
-                    q_text = questions[i] if i < len(questions) else f"Q{i+1}"
-                    collected_answers.append(f"Q: {q_text}\nA: {ans}")
+                if skip_clarification:
+                    collected_answers = [{"skip": True}]
+                elif len(answers) != len(questions):
+                    self.send_response(400)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "Answer one response for each clarification question"}).encode("utf-8"))
+                    return
+                else:
+                    collected_answers = []
+                    for question, answer in zip(questions, answers):
+                        if isinstance(question, dict):
+                            question_text = str(question.get("question", ""))
+                            category = question.get("category", "product")
+                            selection_mode = question.get("selection_mode", "single")
+                        else:
+                            question_text = str(question)
+                            category = "product"
+                            selection_mode = "single"
+
+                        if isinstance(answer, str):
+                            if category == "technology":
+                                self.send_response(400)
+                                self._send_cors_headers()
+                                self.send_header("Content-Type", "application/json")
+                                self.end_headers()
+                                self.wfile.write(json.dumps({"error": "Select one of the supported implementation stacks"}).encode("utf-8"))
+                                return
+                            collected_answers.append({
+                                "question": question_text,
+                                "category": category,
+                                "selected_options": [],
+                                "details": answer.strip(),
+                            })
+                            continue
+
+                        if not isinstance(answer, dict):
+                            self.send_response(400)
+                            self._send_cors_headers()
+                            self.send_header("Content-Type", "application/json")
+                            self.end_headers()
+                            self.wfile.write(json.dumps({"error": "Each answer must be an object"}).encode("utf-8"))
+                            return
+
+                        selected_options = answer.get("selected_options", [])
+                        details = answer.get("details", "")
+                        question_options = question.get("options", []) if isinstance(question, dict) else []
+                        if (
+                            not isinstance(selected_options, list)
+                            or not all(isinstance(option, str) for option in selected_options)
+                            or not isinstance(details, str)
+                            or (selection_mode == "single" and len(selected_options) > 1)
+                            or (
+                                category == "technology"
+                                and (
+                                    len(selected_options) != 1
+                                    or selected_options[0] not in question_options
+                                    or bool(details.strip())
+                                )
+                            )
+                            or (not selected_options and not details.strip())
+                        ):
+                            self.send_response(400)
+                            self._send_cors_headers()
+                            self.send_header("Content-Type", "application/json")
+                            self.end_headers()
+                            self.wfile.write(json.dumps({"error": "Provide a valid selection or additional details for each question"}).encode("utf-8"))
+                            return
+
+                        collected_answers.append({
+                            "question": question_text,
+                            "category": category,
+                            "selected_options": selected_options,
+                            "details": details.strip(),
+                        })
 
                 resume_input = {
                     "user_answers": prior_answers + collected_answers,
                     "current_stage": "requirements",
                     "workflow_status": "running",
                 }
+                resume_result = {**prev_result, **resume_input}
+                session["result"] = resume_result
 
                 session["is_running"] = True
                 session["status"] = "running"
                 session["error"] = None
                 session["cancel_requested"] = False
 
+            _persist_session_snapshot(session_id, resume_result)
             worker = threading.Thread(
                 target=run_pipeline_thread,
                 args=(session_id, thread_id, resume_input),
@@ -632,6 +868,72 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"status": "resumed", "session_id": session_id}).encode("utf-8"))
+            return
+
+        elif path == "/api/test-approval":
+            session_id = body.get("session_id")
+            allow_tests = body.get("allow_tests")
+            allow_docker = body.get("allow_docker")
+            if not isinstance(allow_tests, bool) or not isinstance(allow_docker, bool):
+                self.send_response(400)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "error": "allow_tests and allow_docker must both be explicit boolean choices"
+                }).encode("utf-8"))
+                return
+
+            with sessions_lock:
+                session = sessions.get(session_id)
+                if not session:
+                    self.send_response(404)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "Session not found"}).encode("utf-8"))
+                    return
+                if session.get("status") != "approval_required" or session.get("is_running"):
+                    self.send_response(409)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "No test execution approval is pending"}).encode("utf-8"))
+                    return
+
+                thread_id = session["thread_id"]
+                if session.get("result"):
+                    session["result"].pop("test_approval_request", None)
+                session["is_running"] = True
+                session["status"] = "running"
+                session["stage"] = "test_approval"
+                session["error"] = None
+                session["cancel_requested"] = False
+
+            worker = threading.Thread(
+                target=run_pipeline_thread,
+                args=(
+                    session_id,
+                    thread_id,
+                    Command(resume={
+                        "allow_tests": allow_tests,
+                        "allow_docker": allow_docker,
+                    }),
+                ),
+                daemon=True,
+            )
+            worker.start()
+
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "status": "resumed",
+                "allow_tests": allow_tests,
+                "allow_docker": allow_docker,
+                "session_id": session_id,
+            }).encode("utf-8"))
             return
 
         elif path == "/api/release":
