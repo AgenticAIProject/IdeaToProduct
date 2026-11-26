@@ -17,7 +17,7 @@ sys.path.append(str(ROOT_DIR / "Agents"))
 
 from Agents.State_definition import AgentState
 from Agents.graph import graph
-from Agents.ReleaseAgent import Release_Agent
+from Agents.ReleaseAgent import Release_Agent, sanitize_release_state
 import imports as agent_imports
 import db_logger
 
@@ -26,13 +26,20 @@ sessions = db_logger.load_all_sessions()
 sessions_lock = threading.Lock()
 
 
+def _without_release_credentials(result: dict | None) -> dict | None:
+    if result is None:
+        return None
+    return sanitize_release_state(result)
+
+
 def _persist_session_snapshot(session_id: str, result: dict | None = None) -> None:
+    sanitized_result = _without_release_credentials(result)
     with sessions_lock:
         session = dict(sessions[session_id])
-        if result is not None:
-            session["result"] = dict(result)
-    if result is not None:
-        db_logger.save_artifacts(session_id, result)
+        if sanitized_result is not None:
+            session["result"] = sanitized_result
+    if sanitized_result is not None:
+        db_logger.save_artifacts(session_id, sanitized_result)
     db_logger.save_session(session_id, session)
 
 
@@ -129,8 +136,13 @@ def run_release_thread(
             session["status"] = "running"
             session["stage"] = "release"
             session["error"] = None
+            start_snapshot = dict(session)
+        db_logger.save_session(session_id, start_snapshot)
 
         release_update = Release_Agent(release_state)
+        release_state = _without_release_credentials(release_state) or {}
+        release_state.pop("release_repo_url", None)
+        release_state.pop("release_commit_message", None)
         with sessions_lock:
             release_state.update(release_update)
             session = sessions[session_id]
@@ -561,7 +573,7 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
                     "status": session.get("status", "running"),
                     "stage": session.get("stage", "requirements"),
                     "error": session.get("error"),
-                    "result": session.get("result"),
+                    "result": _without_release_credentials(session.get("result")),
                 }
 
             self.send_response(200)
@@ -938,9 +950,34 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
 
         elif path == "/api/release":
             session_id = body.get("session_id")
-            repo_url = str(body.get("repo_url", "")).strip()
-            github_token = str(body.get("github_token", "")).strip()
-            commit_message = str(body.get("commit_message", "")).strip()
+            repo_url = body.get("repo_url", "")
+            github_token = body.get("github_token", "")
+            commit_message = body.get("commit_message", "")
+            if (
+                not isinstance(repo_url, str)
+                or not isinstance(github_token, str)
+                or not isinstance(commit_message, str)
+            ):
+                self.send_response(400)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "error": "repo_url, github_token, and commit_message must be strings"
+                }).encode("utf-8"))
+                return
+            repo_url = repo_url.strip()
+            github_token = github_token.strip()
+            commit_message = commit_message.strip()
+            if len(repo_url) > 500 or len(commit_message) > 5000 or len(github_token) > 500:
+                self.send_response(400)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "error": "Release fields exceed their maximum allowed length"
+                }).encode("utf-8"))
+                return
             with sessions_lock:
                 session = sessions.get(session_id)
                 if not session:
@@ -991,7 +1028,9 @@ class PipelineServerHandler(SimpleHTTPRequestHandler):
                 session["status"] = "running"
                 session["stage"] = "release"
                 session["error"] = None
+                release_snapshot = dict(session)
 
+            db_logger.save_session(session_id, release_snapshot)
             worker = threading.Thread(
                 target=run_release_thread,
                 args=(session_id, repo_url, github_token, commit_message),

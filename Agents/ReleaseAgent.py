@@ -2,8 +2,10 @@ import os
 import subprocess
 import base64
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
+
+import httpx
 
 try:
     from State_definition import AgentState
@@ -11,7 +13,11 @@ except ModuleNotFoundError:  # pragma: no cover - package import fallback
     from Agents.State_definition import AgentState
 
 
-def _git(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _git(
+    project_dir: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["git", *args],
@@ -20,7 +26,11 @@ def _git(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
             text=True,
             check=False,
             timeout=120,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env={
+                **os.environ,
+                **(env or {}),
+                "GIT_TERMINAL_PROMPT": "0",
+            },
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"git {' '.join(args[:2])} timed out after 120 seconds") from exc
@@ -67,12 +77,118 @@ def _next_release_version(state: AgentState) -> int:
     return cast(int, state.get("release_version", 0)) + 1
 
 
+def sanitize_release_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Return a release state safe to retain or send back to the browser."""
+    sanitized = dict(state)
+    sanitized.pop("release_github_token", None)
+    sanitized.pop("github_token", None)
+    return sanitized
+
+
+def _github_api_request(
+    method: str,
+    endpoint: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    try:
+        response = httpx.request(
+            method,
+            f"https://api.github.com{endpoint}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "IdeaToProduct-Release-Agent",
+            },
+            json=payload,
+            timeout=20.0,
+        )
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Unable to connect to GitHub: {exc}") from exc
+
+    try:
+        response_data = response.json()
+    except ValueError:
+        response_data = {}
+    return response.status_code, response_data
+
+
+def _repository_has_commits(endpoint: str, token: str) -> bool:
+    status, commits = _github_api_request("GET", f"{endpoint}/commits?per_page=1", token)
+    if status == 409:
+        return False
+    if status != 200 or not isinstance(commits, list):
+        message = (
+            commits.get("message", "GitHub could not check repository contents.")
+            if isinstance(commits, dict)
+            else "GitHub returned an invalid repository contents response."
+        )
+        raise RuntimeError(f"GitHub repository content check failed (HTTP {status}): {message}")
+    return bool(commits)
+
+
+def _ensure_github_repository(repo_url: str, token: str) -> bool:
+    """Create a private repository if absent; reuse only an empty existing repository."""
+    parsed = urlsplit(repo_url)
+    owner, repository_name = parsed.path.strip("/").removesuffix(".git").split("/")
+    endpoint = f"/repos/{owner}/{repository_name}"
+
+    status, repository = _github_api_request("GET", endpoint, token)
+    if status == 200:
+        if _repository_has_commits(endpoint, token):
+            raise RuntimeError(
+                f"GitHub repository {owner}/{repository_name} already has content. "
+                "Choose an empty repository to avoid overwriting existing work."
+            )
+        return False
+    if status != 404:
+        message = repository.get("message", "GitHub could not check the repository.")
+        raise RuntimeError(f"GitHub repository check failed (HTTP {status}): {message}")
+
+    user_status, user = _github_api_request("GET", "/user", token)
+    if user_status != 200 or not user.get("login"):
+        message = user.get("message", "GitHub could not identify the token owner.")
+        raise RuntimeError(f"GitHub authentication failed (HTTP {user_status}): {message}")
+
+    if str(user["login"]).casefold() == owner.casefold():
+        create_endpoint = "/user/repos"
+    else:
+        create_endpoint = f"/orgs/{owner}/repos"
+
+    create_status, created = _github_api_request(
+        "POST",
+        create_endpoint,
+        token,
+        {"name": repository_name, "private": True, "auto_init": False},
+    )
+    if create_status in {201, 202}:
+        return True
+
+    if create_status == 422:
+        # Another request may have created the repository after the initial lookup.
+        check_status, _ = _github_api_request("GET", endpoint, token)
+        if check_status == 200:
+            if _repository_has_commits(endpoint, token):
+                raise RuntimeError(
+                    f"GitHub repository {owner}/{repository_name} already has content. "
+                    "Choose an empty repository to avoid overwriting existing work."
+                )
+            return False
+
+    message = created.get("message", "GitHub could not create the repository.")
+    raise RuntimeError(
+        f"GitHub repository creation failed (HTTP {create_status}): {message}. "
+        "The token must be allowed to create private repositories for this owner."
+    )
+
+
 def Release_Agent(state: AgentState) -> dict:
     """
     Release Agent (Stage 7):
     - Requires the project to be approval_status == "approved".
-    - Pushes the generated project folder to GitHub using GITHUB_REPO_URL.
-    - Deletes the generated project from disk after a successful push.
+    - Creates a private GitHub repository when the requested target is absent.
+    - Pushes the generated project folder to GitHub after explicit user approval.
     """
     print("\nRelease Agent preparing approved project for GitHub...")
 
@@ -139,6 +255,7 @@ def Release_Agent(state: AgentState) -> dict:
     )
     try:
         repo_url = _normalize_github_repo_url(repo_url)
+        repository_created = _ensure_github_repository(repo_url, github_token)
         if not (project_dir / ".git").exists():
             init_result = _git(project_dir, "init")
             if init_result.returncode != 0:
@@ -174,22 +291,24 @@ def Release_Agent(state: AgentState) -> dict:
                 raise RuntimeError(f"git commit failed: {commit_result.stderr.strip() or commit_result.stdout.strip()}")
 
         push_args = ["push", "-u", "origin", "HEAD"]
+        push_env = None
         if github_token and repo_url.startswith("https://"):
             credentials = base64.b64encode(
                 f"x-access-token:{github_token}".encode("utf-8")
             ).decode("ascii")
-            push_args = [
-                "-c",
-                f"http.extraheader=Authorization: Basic {credentials}",
-                *push_args,
-            ]
-        push_result = _git(project_dir, *push_args)
+            push_env = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraheader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credentials}",
+            }
+        push_result = _git(project_dir, *push_args, env=push_env)
         if push_result.returncode != 0:
             push_error = push_result.stderr.strip() or push_result.stdout.strip()
             if "authentication failed" in push_error.lower() or "403" in push_error:
                 raise RuntimeError(
-                    "GitHub authentication failed. Revoke the exposed token, create a new "
-                    "token with repository Contents read/write permission, and retry."
+                    "GitHub rejected the token. Check that it is valid, has permission to create "
+                    "a private repository and write repository contents, and is authorized for "
+                    "the selected organization."
                 )
             raise RuntimeError(f"git push failed: {push_error}")
 
@@ -201,6 +320,9 @@ def Release_Agent(state: AgentState) -> dict:
                 "project_id": project_id,
                 "project_path": str(project_dir),
                 "remote_url": repo_url,
+                "repository_created": repository_created,
+                "visibility": "private",
+                "commit_message": commit_message if status_result.stdout.strip() else "",
                 "deleted_from_disk": False,
                 "pushed_to_github": True,
             },
@@ -217,6 +339,7 @@ def Release_Agent(state: AgentState) -> dict:
                 "project_id": project_id,
                 "project_path": str(project_dir),
                 "remote_url": repo_url,
+                "repository_created": locals().get("repository_created", False),
                 "deleted_from_disk": False,
                 "error": str(exc),
             },

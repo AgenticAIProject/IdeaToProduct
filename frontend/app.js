@@ -30,7 +30,6 @@ const State = {
   projectName: 'Untitled',
   idea: '',
   githubRepo: '',
-  githubToken: '',
   currentView: 'overview',
   lastLoggedStage: null,
   pollTimer: null,
@@ -1058,7 +1057,13 @@ function githubReleaseStatusMarkup(releaseData = {}, isRunning = false, requestE
     return `<span class="gh-status-badge gh-status-running"><span class="gh-spinner"></span> Publishing to GitHub…</span>`;
   }
   if (releaseData.status === 'success') {
-    return `<span class="gh-status-badge gh-status-success">Published to ${escHtml(releaseData.remote_url || 'GitHub')}</span>`;
+    const repositoryAction = releaseData.repository_created
+      ? 'Private repository created and published'
+      : 'Published to';
+    const commit = releaseData.commit_message
+      ? ` · Commit: ${escHtml(releaseData.commit_message)}`
+      : '';
+    return `<span class="gh-status-badge gh-status-success">${repositoryAction} ${escHtml(releaseData.remote_url || 'GitHub')}${commit}</span>`;
   }
   const failure = requestError
     || releaseData.error
@@ -1988,11 +1993,12 @@ function renderGitHubView() {
           <div class="gh-field">
             <label class="gh-label" for="githubRepoInput">
               <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M2 4.5h10M2 7h10M2 9.5h6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-              Repository URL or owner/repo
+              Repository name (owner/repo)
             </label>
             <div class="gh-input-wrap">
-              <input id="githubRepoInput" class="gh-input" type="text" value="${escHtml(State.githubRepo)}" placeholder="https://github.com/owner/repo.git" spellcheck="false" />
+              <input id="githubRepoInput" class="gh-input" type="text" value="${escHtml(State.githubRepo)}" placeholder="owner/repo or https://github.com/owner/repo" spellcheck="false" />
             </div>
+            <div class="gh-hint">If it does not exist, a private repository will be created. Existing repositories must be empty; existing content is never overwritten.</div>
           </div>
 
           <div class="gh-field">
@@ -2001,9 +2007,9 @@ function renderGitHubView() {
               Personal Access Token
             </label>
             <div class="gh-input-wrap">
-              <input id="githubTokenInput" class="gh-input" type="password" value="${escHtml(State.githubToken)}" placeholder="ghp_xxxxxxxxxxxx" spellcheck="false" />
+              <input id="githubTokenInput" class="gh-input" type="password" placeholder="GitHub personal access token" spellcheck="false" autocomplete="off" />
             </div>
-            <div class="gh-hint">GitHub requires a token with repository Contents write access for publishing. Never stored beyond this request.</div>
+            <div class="gh-hint">Token needs permission to create private repositories and push code (classic token: repo scope). It is used only for this request and is not saved by the server.</div>
           </div>
 
           <div class="gh-field">
@@ -2024,7 +2030,7 @@ function renderGitHubView() {
               <path d="M7 1v8M4 6l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
               <path d="M2 11h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
             </svg>
-            Publish to GitHub
+            Create repository & push
           </button>
         </div>
       </div>
@@ -2068,7 +2074,7 @@ function renderGitHubView() {
         setTimeout(() => $('githubRepoInput').classList.remove('gh-input-error'), 800);
         return;
       }
-      if (!window.confirm(`Publish the generated project to ${repo}? This will create a commit and push it to that GitHub repository.`)) {
+      if (!window.confirm(`Create a private GitHub repository if needed, then commit and push this project to ${repo}? Existing non-empty repositories will not be overwritten.`)) {
         return;
       }
       State.githubRepo = repo;
@@ -2082,7 +2088,6 @@ function renderGitHubView() {
       }
 
       const token = $('githubTokenInput')?.value.trim() || '';
-      State.githubToken = token; // persist across re-renders
       const commitMessage = $('githubCommitMsg')?.value.trim() || '';
       fetch(`${API}/api/release`, {
         method: 'POST',

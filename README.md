@@ -229,11 +229,18 @@ requirements and design sections for a single-file overview.
 
 **Input:** Review approval + final artifacts
 
-**Output:** Release artifact
+**Output:** Private GitHub repository and release artifact
 
-The Release Agent prepares release notes and a versioned release summary.
+After explicit confirmation in the GitHub Integration UI, the Release Agent
+creates the requested private repository if it does not exist, commits the
+generated project using the supplied commit message, and pushes it. An existing
+repository is reused only when it has no commits; non-empty repositories are
+rejected to avoid overwriting existing work. The project remains available
+locally after publishing or a failed release.
 
 Release execution is blocked unless the required review approval exists.
+The token must be permitted to create a private repository and write its
+contents. It is not retained in the session result or server persistence.
 
 ---
 
